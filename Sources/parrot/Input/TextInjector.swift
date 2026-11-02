@@ -28,15 +28,37 @@ enum TextInjector {
 
     private static func injectLine(_ line: String) {
         guard !line.isEmpty else { return }
-        let utf16 = Array(line.utf16)
-        let chunkSize = 20
-        var index = 0
-        while index < utf16.count {
-            let end = min(index + chunkSize, utf16.count)
-            var chunk = Array(utf16[index..<end])
+        for var chunk in chunks(of: line) {
             postChunk(&chunk)
-            index = end
         }
+    }
+
+    /// Split into chunks of at most `limit` UTF-16 units, only at character
+    /// boundaries. Cutting at a fixed offset can halve an emoji's surrogate pair
+    /// and type garbage. A single character over the limit (rare: long combining
+    /// sequences) splits between its scalars, which never halves a pair.
+    static func chunks(of line: String, limit: Int = 20) -> [[UniChar]] {
+        var chunks: [[UniChar]] = []
+        var current: [UniChar] = []
+        func add(_ units: [UniChar]) {
+            if current.count + units.count > limit, !current.isEmpty {
+                chunks.append(current)
+                current = []
+            }
+            current += units
+        }
+        for character in line {
+            let units = Array(String(character).utf16)
+            if units.count <= limit {
+                add(units)
+            } else {
+                for scalar in character.unicodeScalars {
+                    add(Array(String(scalar).utf16))
+                }
+            }
+        }
+        if !current.isEmpty { chunks.append(current) }
+        return chunks
     }
 
     private static func postReturn() {

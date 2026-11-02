@@ -63,8 +63,21 @@ enum TextInjector {
 
     private static func postReturn() {
         // 0x24 = kVK_Return.
-        post(CGEvent(keyboardEventSource: nil, virtualKey: 0x24, keyDown: true))
-        post(CGEvent(keyboardEventSource: nil, virtualKey: 0x24, keyDown: false))
+        post(makeKey(0x24, down: true))
+        post(makeKey(0x24, down: false))
+    }
+
+    /// A private source plus cleared flags keeps held keys out of our events.
+    /// Otherwise a held modifier, like a hotkey held for the next dictation,
+    /// can turn the text into keyboard shortcuts.
+    private static func makeKey(_ virtualKey: CGKeyCode, down: Bool) -> CGEvent? {
+        let event = CGEvent(
+            keyboardEventSource: CGEventSource(stateID: .privateState),
+            virtualKey: virtualKey,
+            keyDown: down
+        )
+        event?.flags = []
+        return event
     }
 
     private static func post(_ event: CGEvent?) {
@@ -76,12 +89,10 @@ enum TextInjector {
         let length = chunk.count
         guard length > 0 else { return }
 
-        let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)
+        // The text goes on key-down only. Some apps insert it again from key-up.
+        let down = makeKey(0, down: true)
         down?.keyboardSetUnicodeString(stringLength: length, unicodeString: &chunk)
         post(down)
-
-        let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
-        up?.keyboardSetUnicodeString(stringLength: length, unicodeString: &chunk)
-        post(up)
+        post(makeKey(0, down: false))
     }
 }

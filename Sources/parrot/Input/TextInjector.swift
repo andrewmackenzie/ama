@@ -6,6 +6,10 @@ import Foundation
 /// every text field on macOS; some Electron apps and secure password fields
 /// can drop characters (platform constraint).
 enum TextInjector {
+    /// Tags our synthetic keystrokes so `HotkeyMonitor` can tell them from real
+    /// ones. Otherwise a dictation still typing would cancel the next one.
+    static let eventMarker: Int64 = 0x414D41
+
     /// Inject the given text at the current cursor location.
     /// Splits long strings into chunks because the underlying API has a
     /// per-event character limit (~20 chars).
@@ -37,10 +41,13 @@ enum TextInjector {
 
     private static func postReturn() {
         // 0x24 = kVK_Return.
-        CGEvent(keyboardEventSource: nil, virtualKey: 0x24, keyDown: true)?
-            .post(tap: .cgSessionEventTap)
-        CGEvent(keyboardEventSource: nil, virtualKey: 0x24, keyDown: false)?
-            .post(tap: .cgSessionEventTap)
+        post(CGEvent(keyboardEventSource: nil, virtualKey: 0x24, keyDown: true))
+        post(CGEvent(keyboardEventSource: nil, virtualKey: 0x24, keyDown: false))
+    }
+
+    private static func post(_ event: CGEvent?) {
+        event?.setIntegerValueField(.eventSourceUserData, value: eventMarker)
+        event?.post(tap: .cgSessionEventTap)
     }
 
     private static func postChunk(_ chunk: inout [UniChar]) {
@@ -49,10 +56,10 @@ enum TextInjector {
 
         let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)
         down?.keyboardSetUnicodeString(stringLength: length, unicodeString: &chunk)
-        down?.post(tap: .cgSessionEventTap)
+        post(down)
 
         let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
         up?.keyboardSetUnicodeString(stringLength: length, unicodeString: &chunk)
-        up?.post(tap: .cgSessionEventTap)
+        post(up)
     }
 }

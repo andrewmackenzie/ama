@@ -7,7 +7,11 @@ import Foundation
 /// Requires Accessibility permission. If the tap fails to register, callers
 /// will see an error from `start()`.
 final class HotkeyMonitor {
-    enum Event { case pressed, released }
+    enum Event {
+        case pressed, released
+        /// Another key went down while the hotkey is held.
+        case otherKeyPressed
+    }
     enum HotkeyError: Error { case tapCreateFailed }
 
     /// The push-to-talk key we watch. Default: Fn.
@@ -191,6 +195,10 @@ final class HotkeyMonitor {
                         .utf8
                 ))
         }
+        if type == .keyDown {
+            if isPressed, isRealKeyPress(event) { onEvent?(.otherKeyPressed) }
+            return
+        }
         guard type == .flagsChanged else { return }
         let pressed: Bool
         switch hotkey.transition(for: event) {
@@ -201,6 +209,16 @@ final class HotkeyMonitor {
         guard pressed != isPressed else { return }
         isPressed = pressed
         onEvent?(pressed ? .pressed : .released)
+    }
+
+    /// False for the keyDowns that don't mean the user pressed another key: our
+    /// own injected text (an earlier dictation still typing), auto-repeat from a
+    /// key held since before the hotkey, and keycode 179, which the Globe key can
+    /// send alongside its Fn flag (seen with Karabiner, anomalyco/hex#462).
+    private func isRealKeyPress(_ event: CGEvent) -> Bool {
+        event.getIntegerValueField(.eventSourceUserData) != TextInjector.eventMarker
+            && event.getIntegerValueField(.keyboardEventAutorepeat) == 0
+            && event.getIntegerValueField(.keyboardEventKeycode) != 179
     }
 }
 

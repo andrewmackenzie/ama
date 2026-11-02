@@ -66,8 +66,10 @@ final class DictationEngine: ObservableObject {
     /// focus moved to another window or app while you kept talking.
     private var focusTarget: FocusTarget?
     private var awaitingSecondTap = false
-    private var pendingTapSamples: [Float]?
-    private var deferredTranscribe: DispatchWorkItem?
+    private var secondTapTimeout: DispatchWorkItem?
+    /// Another key pressed this soon after the hotkey means a shortcut like
+    /// Fn+Delete, not dictation. Later than this, typing mid-dictation is fine.
+    private let chordCancelWindow: TimeInterval = 1.0
     /// Set when a press is consumed as a control gesture (lock/stop) so its
     /// matching release is ignored.
     private var ignoreNextRelease = false
@@ -167,6 +169,7 @@ final class DictationEngine: ObservableObject {
                 switch event {
                 case .pressed: self.handlePress()
                 case .released: self.handleRelease()
+                case .otherKeyPressed: self.handleOtherKeyPressed()
                 }
             }
             hotkeyActive = true
@@ -231,13 +234,11 @@ final class DictationEngine: ObservableObject {
     func setDoubleTapLock(_ enabled: Bool) {
         doubleTapLockEnabled = enabled
         if !enabled {
-            // Flush any pending first-tap clip so nothing is left dangling.
-            cancelDeferredTranscribe()
+            // End any pending first-tap wait so the pill isn't left dangling.
+            cancelSecondTapTimeout()
             if awaitingSecondTap {
                 awaitingSecondTap = false
-                let samples = pendingTapSamples ?? []
-                pendingTapSamples = nil
-                transcribeAndInject(samples)
+                overlay?.hide()
             }
         }
     }
@@ -288,8 +289,9 @@ final class DictationEngine: ObservableObject {
     // Gestures on the push-to-talk key:
     //   • Hold → record while held, transcribe on release (push-to-talk).
     //   • Double-tap → lock into hands-free dictation; press again to stop.
-    // To keep push-to-talk instant, only a *short* tap defers briefly to see if
-    // a second tap follows; a real hold transcribes immediately on release.
+    // A *short* tap is too brief to be speech, so its clip is thrown away; the
+    // pill just stays up briefly to see if a second tap follows. A real hold
+    // transcribes on release.
 
     private func handlePress() {
         // Ignore presses until the model is ready.
@@ -307,10 +309,9 @@ final class DictationEngine: ObservableObject {
         }
 
         if awaitingSecondTap {
-            // Second tap → enter hands-free locked mode; discard the first clip.
+            // Second tap → enter hands-free locked mode.
             awaitingSecondTap = false
-            cancelDeferredTranscribe()
-            pendingTapSamples = nil
+            cancelSecondTapTimeout()
             ignoreNextRelease = true
             enterLocked()
             return
@@ -334,26 +335,35 @@ final class DictationEngine: ObservableObject {
 
         let dwell = pressTime.map { Date().timeIntervalSince($0) } ?? .greatestFiniteMagnitude
 
-        if doubleTapLockEnabled, dwell < shortTapDwell {
-            // Possibly the first tap of a double-tap. Hold the clip and wait a
-            // moment; if a second tap arrives we discard it and lock instead.
-            // Keep the pill up during the wait so it stays continuous into lock.
-            pendingTapSamples = capture.stop()
-            awaitingSecondTap = true
+        if dwell < shortTapDwell {
+            _ = capture.stop()
             status = .idle
+            guard doubleTapLockEnabled else {
+                overlay?.hide()
+                return
+            }
+            // Possibly the first tap of a double-tap. Wait a moment for a second
+            // one. Keep the pill up during the wait so it stays continuous into lock.
+            awaitingSecondTap = true
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.awaitingSecondTap = false
-                let pending = self.pendingTapSamples ?? []
-                self.pendingTapSamples = nil
-                self.transcribeAndInject(pending)
+                self.overlay?.hide()
             }
-            deferredTranscribe = work
+            secondTapTimeout = work
             DispatchQueue.main.asyncAfter(deadline: .now() + doubleTapWindow, execute: work)
         } else {
             // Normal push-to-talk.
             finishCaptureAfterTail()
         }
+    }
+
+    private func handleOtherKeyPressed() {
+        guard status == .recording, !isLocked, let pressTime,
+              Date().timeIntervalSince(pressTime) < chordCancelWindow else { return }
+        _ = capture.stop()
+        overlay?.hide()
+        status = .idle
     }
 
     // MARK: - Recording helpers
@@ -407,9 +417,9 @@ final class DictationEngine: ObservableObject {
         transcribeAndInject(capture.stop())
     }
 
-    private func cancelDeferredTranscribe() {
-        deferredTranscribe?.cancel()
-        deferredTranscribe = nil
+    private func cancelSecondTapTimeout() {
+        secondTapTimeout?.cancel()
+        secondTapTimeout = nil
     }
 
     private func transcribeAndInject(_ samples: [Float]) {

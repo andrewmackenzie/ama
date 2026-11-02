@@ -17,6 +17,8 @@ final class HotkeyMonitor {
     private var tap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var isPressed = false
+    private var systemObservers: [NSObjectProtocol] = []
+    private var watchdog: Timer?
 
     init(hotkey: Hotkey = .fn, debug: Bool = false) {
         self.hotkey = hotkey
@@ -45,6 +47,24 @@ final class HotkeyMonitor {
             throw HotkeyError.tapCreateFailed
         }
 
+        try installTap()
+        observeSystemTransitions()
+        startWatchdog()
+    }
+
+    func stop() {
+        for observer in systemObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        systemObservers = []
+        watchdog?.invalidate()
+        watchdog = nil
+        removeTap()
+        isPressed = false
+        onEvent = nil
+    }
+
+    private func installTap() throws {
         let mask: CGEventMask =
             (1 << CGEventType.flagsChanged.rawValue)
             | (1 << CGEventType.keyDown.rawValue)
@@ -74,16 +94,91 @@ final class HotkeyMonitor {
         self.runLoopSource = source
     }
 
-    func stop() {
+    private func removeTap() {
         if let tap {
             CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
         }
         if let source = runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
         }
         tap = nil
         runLoopSource = nil
-        onEvent = nil
+    }
+
+    // MARK: - Tap recovery
+    //
+    // macOS can turn an event tap off, and when it does the hotkey just stops
+    // working: no error, the app looks healthy, and only a relaunch used to fix
+    // it. It tells us for a timeout or user input, but it can also do it silently
+    // across sleep (seen by Hex, kitlangton/Hex#250). So recovery has three paths:
+    // the disabled callback, a rebuild on wake or session switch, and a watchdog
+    // for anything those miss.
+
+    /// A wake or fast-user-switch can leave a tap enabled but dead, so rebuild
+    /// rather than trust its state.
+    private func observeSystemTransitions() {
+        guard systemObservers.isEmpty else { return }
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            let observer = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.rebuildTap()
+            }
+            systemObservers.append(observer)
+        }
+    }
+
+    /// Every couple of seconds is plenty: the check is cheap, but it only has to
+    /// beat the user noticing, and this app idles at 0% CPU on purpose.
+    private func startWatchdog() {
+        guard watchdog == nil else { return }
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+            self?.checkTap()
+        }
+        timer.tolerance = 1
+        RunLoop.main.add(timer, forMode: .common)
+        watchdog = timer
+    }
+
+    private func checkTap() {
+        guard let tap else {
+            rebuildTap()
+            return
+        }
+        if !CGEvent.tapIsEnabled(tap: tap) { reviveTap() }
+    }
+
+    fileprivate func reviveTap() {
+        guard let tap else { return }
+        log("event tap was disabled; re-enabling")
+        CGEvent.tapEnable(tap: tap, enable: true)
+        releaseIfKeyUpWasMissed()
+    }
+
+    private func rebuildTap() {
+        // Without this check a revoked grant would retry tapCreate forever.
+        guard onEvent != nil, AXIsProcessTrusted() else { return }
+        removeTap()
+        do {
+            try installTap()
+        } catch {
+            log("event tap rebuild failed; the watchdog will retry")
+        }
+        releaseIfKeyUpWasMissed()
+    }
+
+    /// The key may have come up while the tap was dead. That release is gone for
+    /// good, so without this the next press would be ignored as a duplicate and a
+    /// held recording would never stop.
+    private func releaseIfKeyUpWasMissed() {
+        guard isPressed else { return }
+        guard !CGEventSource.flagsState(.combinedSessionState).contains(hotkey.flag) else { return }
+        isPressed = false
+        onEvent?(.released)
+    }
+
+    private func log(_ message: String) {
+        FileHandle.standardError.write(Data((message + "\n").utf8))
     }
 
     fileprivate func handle(type: CGEventType, event: CGEvent) {
@@ -119,8 +214,8 @@ private func hotkeyCallback(
     let monitor = Unmanaged<HotkeyMonitor>.fromOpaque(userInfo).takeUnretainedValue()
 
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-        // System disabled our tap; we'll need to re-enable. For now just no-op
-        // and let the user restart ama.
+        // The tap's run loop source is on the main run loop, so this is main.
+        monitor.reviveTap()
         return Unmanaged.passUnretained(event)
     }
 

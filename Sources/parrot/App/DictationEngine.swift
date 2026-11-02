@@ -71,6 +71,11 @@ final class DictationEngine: ObservableObject {
     /// Set when a press is consumed as a control gesture (lock/stop) so its
     /// matching release is ignored.
     private var ignoreNextRelease = false
+    /// Keep recording this long after the key comes up: a release often lands
+    /// while the last word is still sounding, and stopping on the edge clips it.
+    private let postReleaseTail: TimeInterval = 0.20
+    /// The stop waiting out `postReleaseTail`. The mic is still live while set.
+    private var pendingTail: DispatchWorkItem?
 
     init(
         hotkey: Hotkey,
@@ -290,6 +295,10 @@ final class DictationEngine: ObservableObject {
         // Ignore presses until the model is ready.
         if case .loading = status { return }
 
+        // A new press during the tail ends the previous clip now, so it isn't
+        // lost when this press takes over the mic.
+        flushPendingTail()
+
         if isLocked {
             // Press-to-stop while locked.
             ignoreNextRelease = true
@@ -319,18 +328,17 @@ final class DictationEngine: ObservableObject {
         }
         if isLocked { return }
         guard status == .recording else {
-            _ = capture.stop()
+            if pendingTail == nil { _ = capture.stop() }
             return
         }
 
         let dwell = pressTime.map { Date().timeIntervalSince($0) } ?? .greatestFiniteMagnitude
-        let samples = capture.stop()
 
         if doubleTapLockEnabled, dwell < shortTapDwell {
             // Possibly the first tap of a double-tap. Hold the clip and wait a
             // moment; if a second tap arrives we discard it and lock instead.
             // Keep the pill up during the wait so it stays continuous into lock.
-            pendingTapSamples = samples
+            pendingTapSamples = capture.stop()
             awaitingSecondTap = true
             status = .idle
             let work = DispatchWorkItem { [weak self] in
@@ -344,7 +352,7 @@ final class DictationEngine: ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + doubleTapWindow, execute: work)
         } else {
             // Normal push-to-talk.
-            transcribeAndInject(samples)
+            finishCaptureAfterTail()
         }
     }
 
@@ -376,8 +384,27 @@ final class DictationEngine: ObservableObject {
 
     private func finishLocked() {
         isLocked = false
-        let samples = capture.stop()
-        transcribeAndInject(samples)
+        finishCaptureAfterTail()
+    }
+
+    /// Show processing right away, but keep the mic open through the tail.
+    private func finishCaptureAfterTail() {
+        status = .transcribing
+        overlay?.show(.transcribing)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingTail = nil
+            self.transcribeAndInject(self.capture.stop())
+        }
+        pendingTail = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + postReleaseTail, execute: work)
+    }
+
+    private func flushPendingTail() {
+        guard let work = pendingTail else { return }
+        work.cancel()
+        pendingTail = nil
+        transcribeAndInject(capture.stop())
     }
 
     private func cancelDeferredTranscribe() {

@@ -24,6 +24,8 @@ struct FocusTarget {
     /// time, so the overlay can appear on the display being dictated into
     /// rather than always on the primary screen.
     let windowCenter: NSPoint?
+    /// The focused element was a password field at capture time.
+    let isSecure: Bool
 
     @MainActor
     static func capture() -> FocusTarget {
@@ -31,7 +33,13 @@ struct FocusTarget {
         let element = systemFocusedElement()
         let window = element.flatMap(containingWindow)
         return FocusTarget(app: app, element: element, window: window,
-                           windowCenter: window.flatMap(centerPoint))
+                           windowCenter: window.flatMap(centerPoint),
+                           isSecure: element.map(isSecureField) ?? false)
+    }
+
+    @MainActor
+    static func secureFieldIsFocused() -> Bool {
+        systemFocusedElement().map(isSecureField) ?? false
     }
 
     /// True if the captured element still holds keyboard focus right now, so we
@@ -77,6 +85,14 @@ struct FocusTarget {
     private static func systemFocusedElement() -> AXUIElement? {
         let system = AXUIElementCreateSystemWide()
         return copyElement(system, kAXFocusedUIElementAttribute)
+    }
+
+    private static func isSecureField(_ element: AXUIElement) -> Bool {
+        var subrole: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole) == .success else {
+            return false
+        }
+        return subrole as? String == kAXSecureTextFieldSubrole
     }
 
     private static func containingWindow(_ element: AXUIElement) -> AXUIElement? {

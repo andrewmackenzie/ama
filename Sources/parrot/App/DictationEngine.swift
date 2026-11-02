@@ -78,6 +78,14 @@ final class DictationEngine: ObservableObject {
     private let postReleaseTail: TimeInterval = 0.20
     /// The stop waiting out `postReleaseTail`. The mic is still live while set.
     private var pendingTail: DispatchWorkItem?
+    /// You can start talking again while the last clip is still transcribing.
+    /// Clips run one at a time, so text lands in the order it was spoken.
+    private var lastTranscription: Task<Void, Never>?
+    /// The newest clip still transcribing. Only it may end the session: an older
+    /// one finishing must not reset the state of a dictation that started since.
+    private var activeTranscription: UUID?
+    /// Don't let a hung transcription block every later dictation until relaunch.
+    private static let transcriptionQueueLimit: TimeInterval = 60
 
     init(
         hotkey: Hotkey,
@@ -238,7 +246,7 @@ final class DictationEngine: ObservableObject {
             cancelSecondTapTimeout()
             if awaitingSecondTap {
                 awaitingSecondTap = false
-                overlay?.hide()
+                settleAfterDiscard()
             }
         }
     }
@@ -337,18 +345,18 @@ final class DictationEngine: ObservableObject {
 
         if dwell < shortTapDwell {
             _ = capture.stop()
-            status = .idle
             guard doubleTapLockEnabled else {
-                overlay?.hide()
+                settleAfterDiscard()
                 return
             }
             // Possibly the first tap of a double-tap. Wait a moment for a second
             // one. Keep the pill up during the wait so it stays continuous into lock.
+            status = .idle
             awaitingSecondTap = true
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.awaitingSecondTap = false
-                self.overlay?.hide()
+                self.settleAfterDiscard()
             }
             secondTapTimeout = work
             DispatchQueue.main.asyncAfter(deadline: .now() + doubleTapWindow, execute: work)
@@ -362,8 +370,7 @@ final class DictationEngine: ObservableObject {
         guard status == .recording, !isLocked, let pressTime,
               Date().timeIntervalSince(pressTime) < chordCancelWindow else { return }
         _ = capture.stop()
-        overlay?.hide()
-        status = .idle
+        settleAfterDiscard()
     }
 
     // MARK: - Recording helpers
@@ -380,6 +387,17 @@ final class DictationEngine: ObservableObject {
             overlay?.show(.recording)
         } catch {
             log("capture failed: \(error)")
+            settleAfterDiscard()
+        }
+    }
+
+    /// Back to rest after dropping a clip, unless an earlier one is still
+    /// transcribing, which is then what the overlay should show.
+    private func settleAfterDiscard() {
+        if activeTranscription != nil {
+            status = .transcribing
+            overlay?.show(.transcribing)
+        } else {
             status = .idle
             overlay?.hide()
         }
@@ -423,17 +441,26 @@ final class DictationEngine: ObservableObject {
     }
 
     private func transcribeAndInject(_ samples: [Float]) {
+        // Whatever was said into a password field stays out of the transcript,
+        // the progress panel, history, and the debug WAV.
+        if focusTarget?.isSecure == true {
+            log("dictation started in a secure field; discarded")
+            settleAfterDiscard()
+            return
+        }
         if dumpWav, !samples.isEmpty {
             try? WAVWriter.write(samples: samples, sampleRate: 16_000, to: "/tmp/ama-last.wav")
         }
         guard !samples.isEmpty else {
-            overlay?.hide()
-            status = .idle
+            settleAfterDiscard()
             return
         }
         status = .transcribing
         overlay?.show(.transcribing)
-        progressInfo = TranscriptionProgressInfo()   // reset the panel for this run
+
+        let transcription = UUID()
+        activeTranscription = transcription
+        let earlierTranscription = lastTranscription
 
         let transcriber = self.transcriber
         let style = writingStyle
@@ -453,7 +480,9 @@ final class DictationEngine: ObservableObject {
         // Run transcription OFF the main actor. As a main-actor Task it could sit
         // unscheduled for tens of seconds even with the app idle; the ANE work is
         // off-main anyway, so only the final text-insert needs the main actor.
-        Task.detached(priority: .userInitiated) {
+        lastTranscription = Task.detached(priority: .userInitiated) {
+            await Self.wait(for: earlierTranscription, atMost: Self.transcriptionQueueLimit)
+            await MainActor.run { self.progressInfo = TranscriptionProgressInfo() }   // reset the panel for this run
             do {
                 let rawText = try await transcriber.transcribe(samples, onProgress: onProgress)
                 var cleaned = rawText
@@ -464,23 +493,46 @@ final class DictationEngine: ObservableObject {
                     cleaned = await TextCleaner.clean(rawText, systemPrompt: sysPrompt, profile: style, context: appContext.promptContext, corrections: corrections)
                 }
                 let finalText = cleaned
+                if !finalText.isEmpty {
+                    await self.injectRestoringFocus(finalText, to: target)
+                }
                 await MainActor.run {
                     if !finalText.isEmpty {
-                        self.injectRestoringFocus(finalText, to: target)
                         self.lastTranscript = finalText
                         self.history?.add(finalText, raw: rawText)
                     }
-                    self.overlay?.finish()
-                    self.status = .idle
+                    if self.endTranscription(transcription) {
+                        self.overlay?.finish()
+                        self.status = .idle
+                    }
                 }
             } catch {
                 await MainActor.run {
                     self.log("transcription failed: \(error)")
-                    self.overlay?.hide()
-                    self.status = .idle
+                    if self.endTranscription(transcription) {
+                        self.overlay?.hide()
+                        self.status = .idle
+                    }
                 }
             }
         }
+    }
+
+    /// True if this was the newest clip and nothing has started since, so the
+    /// session can go back to idle.
+    private func endTranscription(_ transcription: UUID) -> Bool {
+        guard activeTranscription == transcription else { return false }
+        activeTranscription = nil
+        return status == .transcribing && pendingTail == nil
+    }
+
+    /// Wait for `earlier` to finish, but no longer than `seconds`.
+    private nonisolated static func wait(for earlier: Task<Void, Never>?, atMost seconds: TimeInterval) async {
+        guard let earlier else { return }
+        let (finished, continuation) = AsyncStream.makeStream(of: Void.self)
+        Task { await earlier.value; continuation.finish() }
+        Task { try? await Task.sleep(for: .seconds(seconds)); continuation.finish() }
+        for await _ in finished {}
     }
 
     /// Inject `text` into the exact window that had focus when dictation began.
@@ -488,19 +540,28 @@ final class DictationEngine: ObservableObject {
     /// captured window, restore focus to it, and give it a beat to become key
     /// before posting keystrokes so they can't race the switch into the wrong
     /// window (e.g. another Terminal running a different Claude Code session).
-    private func injectRestoringFocus(_ text: String, to target: FocusTarget?) {
+    private func injectRestoringFocus(_ text: String, to target: FocusTarget?) async {
         guard let target, let app = target.app, !app.isTerminated else {
-            TextInjector.inject(text)
+            typeUnlessSecure(text)
             return
         }
         if target.isStillFocused() {
-            TextInjector.inject(text)
+            typeUnlessSecure(text)
             return
         }
         target.restore()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-            TextInjector.inject(text)
+        try? await Task.sleep(for: .milliseconds(120))
+        typeUnlessSecure(text)
+    }
+
+    /// Checked right before typing because focus can land on a password field
+    /// after the press: a click during transcription, or a restore that missed.
+    private func typeUnlessSecure(_ text: String) {
+        guard !FocusTarget.secureFieldIsFocused() else {
+            log("a secure field has focus; transcript not typed")
+            return
         }
+        TextInjector.inject(text)
     }
 
     private func log(_ message: String) {

@@ -99,43 +99,21 @@ enum DoctorReport {
         }
     }
 
+    /// Read a preference in-process. This used to shell out to `defaults read`
+    /// and `waitUntilExit()`, which spins the run loop; HomeView runs these
+    /// checks inside a SwiftUI update, so a render landing during that spin
+    /// aborted the app at launch (AttributeGraph precondition failure).
     private static func readDefault(domain: String, key: String) -> String? {
-        let task = Process()
-        task.launchPath = "/usr/bin/defaults"
-        task.arguments = ["read", domain, key]
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = Pipe()
-        do {
-            try task.run()
-        } catch {
-            return nil
-        }
-        task.waitUntilExit()
-        guard task.terminationStatus == 0 else { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = CFPreferencesCopyAppValue(key as CFString, domain as CFString) else { return nil }
+        return "\(value)"
     }
 
+    /// In-process for the same reason as `readDefault`: no subprocess wait.
     private static func parentProcessName() -> String? {
-        let ppid = getppid()
-        let task = Process()
-        task.launchPath = "/bin/ps"
-        task.arguments = ["-p", String(ppid), "-o", "comm="]
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = Pipe()
-        do {
-            try task.run()
-        } catch {
-            return nil
-        }
-        task.waitUntilExit()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        guard let s = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
-            return nil
-        }
-        return (s as NSString).lastPathComponent
+        var pathBuffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(getppid(), &pathBuffer, UInt32(pathBuffer.count)) > 0 else { return nil }
+        let path = String(cString: pathBuffer)
+        return path.isEmpty ? nil : (path as NSString).lastPathComponent
     }
 
     static func print(_ checks: [Check]) {

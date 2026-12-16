@@ -75,7 +75,18 @@ enum TextCleaner {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return text }
         let cleaned = await modelClean(trimmed, systemPrompt: systemPrompt, profile: profile, context: context)
-        return applyCorrections(cleaned, rules: parseCorrections(corrections))
+        return applyRules(cleaned, corrections)
+    }
+
+    /// The deterministic half of `clean`: word corrections, then any `shell:`
+    /// rule whose trigger starts the dictation. Needs no model, so it runs
+    /// even when AI cleanup is off or skipped for the app.
+    static func applyRules(_ text: String, _ rulesText: String) -> String {
+        var out = applyCorrections(text, rules: parseCorrections(rulesText))
+        for trigger in shellTriggers(rulesText) {
+            out = ShellCommandRule.apply(out, trigger: trigger)
+        }
+        return out
     }
 
     /// The model half of `clean`: filler/punctuation cleanup via Foundation
@@ -251,6 +262,10 @@ enum TextCleaner {
         SimpleMDM = simple mdm
         Installomator = install a mator, installimator, installomater
         Capstan = cap stan, capston, capstone
+
+        # A dictation starting with this word becomes a shell command with no
+        # quotes or apostrophes:  "Becky, what's up?"  ->  becky whats up
+        shell: becky
         """
 
     private struct CorrectionRule { let canonical: String; let variants: [String] }
@@ -262,7 +277,7 @@ enum TextCleaner {
         var rules: [CorrectionRule] = []
         for rawLine in text.split(whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty || line.hasPrefix("#") { continue }
+            if line.isEmpty || line.hasPrefix("#") || shellTrigger(line) != nil { continue }
             // A line is either "Canonical = misheard, variants" or just a bare
             // "Canonical" — the bare form still biases the recognizer toward the
             // word and normalizes its casing, it just has no misheard forms to
@@ -299,6 +314,20 @@ enum TextCleaner {
     /// every phonetic misspelling ("Attigy"/"Attergy"/…) in the map afterward.
     static func correctionCanonicals(_ correctionsText: String) -> [String] {
         parseCorrections(correctionsText).map(\.canonical)
+            + shellTriggers(correctionsText).map(\.capitalized)
+    }
+
+    /// The trigger words of every `shell: <word>` line.
+    static func shellTriggers(_ rulesText: String) -> [String] {
+        rulesText.split(whereSeparator: \.isNewline).compactMap { shellTrigger(String($0)) }
+    }
+
+    /// The trigger word if `line` is a `shell: <word>` rule, else nil.
+    private static func shellTrigger(_ line: String) -> String? {
+        let line = line.trimmingCharacters(in: .whitespaces)
+        guard line.lowercased().hasPrefix("shell:") else { return nil }
+        let trigger = line.dropFirst("shell:".count).trimmingCharacters(in: .whitespaces).lowercased()
+        return trigger.isEmpty ? nil : trigger
     }
 
     private static func applyCorrections(_ text: String, rules: [CorrectionRule]) -> String {

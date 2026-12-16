@@ -485,7 +485,9 @@ final class DictationEngine: ObservableObject {
             await MainActor.run { self.progressInfo = TranscriptionProgressInfo() }   // reset the panel for this run
             do {
                 let rawText = try await transcriber.transcribe(samples, onProgress: onProgress)
-                var cleaned = rawText
+                // The corrections/shell rules are deterministic, so they run on
+                // every dictation, even in Terminal where the AI pass is skipped.
+                var cleaned = TextCleaner.applyRules(rawText, corrections)
                 if doCleanup, !rawText.isEmpty {
                     // Best-effort: TextCleaner streams with its own inactivity
                     // watchdog, so a stalled ANE falls back to the raw transcript

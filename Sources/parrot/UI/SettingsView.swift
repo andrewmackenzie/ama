@@ -191,6 +191,32 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                // Not gated on the AI toggle: these rules are deterministic and
+                // run on every dictation, Terminal included.
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Word corrections and rules")
+                            .font(.caption.weight(.semibold))
+                        Spacer()
+                        Button("Reset to default") {
+                            settings.cleanupCorrections = TextCleaner.defaultCorrections
+                            engine.setCleanupCorrections(TextCleaner.defaultCorrections)
+                        }
+                        .font(.caption)
+                        .buttonStyle(.link)
+                    }
+                    TextEditor(text: $settings.cleanupCorrections)
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(minHeight: 110)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
+                        .onChange(of: settings.cleanupCorrections) { _, newValue in
+                            engine.setCleanupCorrections(newValue)
+                        }
+                    Text("Words the transcriber gets wrong (Addigy, Claude, product names). Just list them one per line — Ama biases speech recognition toward them so they come out right, no need to know how they're misheard. To also force-fix specific mishears, add `= wrong1, wrong2` after a word. Skip everyday homophones like \"cloud\" — a blind swap would break normal use.\n\nA `shell: becky` line turns any dictation starting with \"Becky\" into a shell command with no quotes or apostrophes: \"Becky, what's Jason's email?\" types `becky whats jasons email`.\n\nThese apply to every dictation, with or without AI cleanup. Edits apply on your next dictation.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 if settings.cleanupEnabled, TextCleaner.isSupported {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
@@ -212,30 +238,6 @@ struct SettingsView: View {
                                 engine.setWritingStyle(newValue)
                             }
                         Text("How Ama should format your text (tone, lists, email greeting/sign-off). Seeded from your preferences; edit freely.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("Word corrections")
-                                .font(.caption.weight(.semibold))
-                            Spacer()
-                            Button("Reset to default") {
-                                settings.cleanupCorrections = TextCleaner.defaultCorrections
-                                engine.setCleanupCorrections(TextCleaner.defaultCorrections)
-                            }
-                            .font(.caption)
-                            .buttonStyle(.link)
-                        }
-                        TextEditor(text: $settings.cleanupCorrections)
-                            .font(.system(.caption, design: .monospaced))
-                            .frame(minHeight: 110)
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
-                            .onChange(of: settings.cleanupCorrections) { _, newValue in
-                                engine.setCleanupCorrections(newValue)
-                            }
-                        Text("Words the transcriber gets wrong (Addigy, Claude, product names). Just list them one per line — Ama biases speech recognition toward them so they come out right, no need to know how they're misheard. To also force-fix specific mishears, add `= wrong1, wrong2` after a word. Edits apply on your next dictation. Skip everyday homophones like \"cloud\" — a blind swap would break normal use.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
